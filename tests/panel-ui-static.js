@@ -645,6 +645,134 @@ check('设置区与顶栏未使用 innerHTML 注入',
 	!/\.innerHTML\s*=/.test(APP) && !/\.innerHTML\s*=/.test(INDEX));
 
 /* ------------------------------------------------------------------ *
+ * 10. 今日 / 本月口径、首屏桶趋势兜底与数字字体
+ * ------------------------------------------------------------------ */
+group('10. 今日 / 本月口径、首屏桶趋势与数字字体');
+const rateValueCss = blockBody('.rate__value', CSS);
+const statValueCss = blockBody('.stat__value', CSS);
+check('.rate__value 与 .stat__value 不使用 --mono 并保留 tabular-nums',
+	!/font-family:\s*var\(--mono\)/.test(rateValueCss) &&
+	!/font-family:\s*var\(--mono\)/.test(statValueCss) &&
+	/font-variant-numeric:\s*tabular-nums/.test(rateValueCss) &&
+	/font-variant-numeric:\s*tabular-nums/.test(statValueCss));
+const rowToggleMatch = CSS.match(/\n\.row-toggle \{([^}]*)\}/);
+const rowToggleCss = rowToggleMatch ? rowToggleMatch[1] : '';
+check('.row-toggle 默认具有可见边框与底色提示',
+	/border:\s*1px solid var\(--line\)/.test(rowToggleCss) &&
+	/background:\s*var\(--panel-2\)/.test(rowToggleCss));
+
+const fnSlice = function (startNeedle, endNeedle) {
+	const a = APP.indexOf(startNeedle);
+	const b = APP.indexOf(endNeedle, a);
+	return (a >= 0 && b > a) ? APP.slice(a, b) : '';
+};
+
+const todayAndChartSrc = [
+	fnSlice('function n0(', 'function fmtRate('),
+	fnSlice('function localDayKey(', 'function readStoredToken('),
+	fnSlice('function findTodayHistory()', 'function recordSample('),
+	fnSlice('function historyBucketSamples()', 'function drawChart(')
+].join('\n');
+
+const dataBox = {
+	app: { history: null, samples: [] },
+	MAX_SAMPLES: 60,
+	Date: Date,
+	Math: Math,
+	Number: Number,
+	Array: Array,
+	isFinite: isFinite
+};
+vm.createContext(dataBox);
+vm.runInContext(todayAndChartSrc + '\n__api = { findTodayHistory, todayStats, historyBucketSamples, chartSeries };', dataBox);
+
+const pad2Local = function (n) { return n < 10 ? '0' + n : String(n); };
+const nowD = new Date();
+const todayKey = nowD.getFullYear() + '-' + pad2Local(nowD.getMonth() + 1) + '-' + pad2Local(nowD.getDate());
+
+dataBox.app.history = {
+	days: [{
+		day: todayKey,
+		buckets: [{ ts: 1700000000 }, { ts: 1700000300 }],
+		summary: { totals: { direct_rx: 300, direct_tx: 100, proxy_rx: 500, proxy_tx: 100, rx: 800, tx: 200 } }
+	}]
+};
+const tsRes1 = dataBox.__api.todayStats();
+check('todayStats：空桶但有 summary 时不返回 0 B，改用 summary',
+	tsRes1.fromHistory === true && tsRes1.source === 'summary' &&
+	tsRes1.bytes === 1000 && tsRes1.direct === 400 && tsRes1.proxy === 600,
+	JSON.stringify(tsRes1));
+
+dataBox.app.history = {
+	days: [{
+		day: '1999-01-01',
+		buckets: [
+			{ ts: 1700000000, direct_rx: 300000, direct_tx: 60000, proxy_rx: 600000, proxy_tx: 240000 },
+			{ ts: 1700000300, direct_rx: 150000, direct_tx: 30000, proxy_rx: 300000, proxy_tx: 120000 }
+		]
+	}]
+};
+const tsRes2 = dataBox.__api.todayStats();
+check('todayStats：跨时区日期不一致时仍可通过带 buckets 的 days[0] 兜底',
+	tsRes2.fromHistory === true && tsRes2.source === 'buckets' && tsRes2.bytes === 1800000,
+	JSON.stringify(tsRes2));
+
+dataBox.app.samples = [];
+const seriesRes1 = dataBox.__api.chartSeries();
+check('chartSeries：本地采样不足 2 点时回退今日 5 分钟桶趋势',
+	seriesRes1.mode === 'buckets' && seriesRes1.points.length === 2 &&
+	seriesRes1.points[0].rx === 3000 && seriesRes1.points[0].tx === 1000,
+	JSON.stringify(seriesRes1));
+
+dataBox.app.samples = [{ t: 1, rx: 10, tx: 5 }, { t: 2, rx: 20, tx: 10 }];
+const seriesRes2 = dataBox.__api.chartSeries();
+check('chartSeries：本地采样达到 2 点后切回实时曲线',
+	seriesRes2.mode === 'live' && seriesRes2.points.length === 2,
+	JSON.stringify(seriesRes2));
+
+const renderCardsSrc = fnSlice('function renderCards()', 'function chartColors()');
+const domStub = {};
+['cardRx', 'cardTx', 'cardRxUnit', 'cardTxUnit', 'cardRxSub', 'cardTxSub',
+	'cardToday', 'cardTodaySub', 'cardMonth', 'cardMonthSub',
+	'cardDevices', 'cardDevicesUnit', 'cardDevicesSub', 'cardClash', 'cardClashSub'
+].forEach(function (k) { domStub[k] = { textContent: '' }; });
+const cardsBox = {
+	dom: domStub,
+	app: {
+		state: {
+			ts: NOW,
+			totals: {
+				rx_rate: 1000, tx_rate: 500,
+				direct_rx: 100, direct_tx: 50,
+				proxy_rx: 200, proxy_tx: 50,
+				month_total: 88 * 1024 * 1024 * 1024
+			},
+			quota: { mode: 'none', monthly_gb: 0, period: '2026-12' },
+			devices: []
+		}
+	},
+	n0: dataBox.n0,
+	str: function (v) { return v == null ? '' : String(v); },
+	pct: function (a, b) { return b > 0 ? (a / b * 100) : 0; },
+	fmtPct: function (v) { return Number(v).toFixed(1) + '%'; },
+	fmtMbps: function () { return '0.01'; },
+	fmtBytes: function (v) { return String(v) + ' B'; },
+	fmtRate: function () { return '1 Kbps'; },
+	todayStats: function () { return { bytes: 0, direct: 0, proxy: 0, fromHistory: false, source: '' }; },
+	totalsSum: function () { return 400; },
+	isOnline: function () { return false; },
+	setText: function (node, text) { if (node) node.textContent = String(text); },
+	Array: Array
+};
+vm.createContext(cardsBox);
+vm.runInContext(renderCardsSrc + '\nrenderCards();', cardsBox);
+check('renderCards：month_total > 0 时副标题不再混入进程直连/代理明细',
+	cardsBox.dom.cardMonthSub.textContent.indexOf('直连') < 0 &&
+	cardsBox.dom.cardMonthSub.textContent.indexOf('代理') < 0 &&
+	cardsBox.dom.cardMonthSub.textContent.indexOf('跨月自动归零') >= 0,
+	cardsBox.dom.cardMonthSub.textContent);
+
+/* ------------------------------------------------------------------ *
  * 结果
  * ------------------------------------------------------------------ */
 console.log('\n' + '-'.repeat(62));

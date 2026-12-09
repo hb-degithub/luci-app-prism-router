@@ -86,6 +86,7 @@ class ConfigClient {
                 "busy" -> "路由器正忙，请稍后重试"
                 "confirm_required" -> "需要二次确认（APPLY）"
                 "unauthorized" -> "登录已过期，请重新登录"
+                "write_disabled" -> "路由器未开启管理写操作（需在路由器设置 panel.write_enabled=1）"
                 "forbidden" -> "没有权限执行该操作"
                 "unsupported", "method_not_allowed" -> "路由器不支持该操作，请先升级面板插件"
                 "internal" -> "路由器内部错误，请稍后重试"

@@ -250,6 +250,7 @@ class AdminClient {
         "bad_credentials" -> "密码错误，请重试"
         "rate_limited" -> "尝试过于频繁，请 1 分钟后再试"
         "unauthorized" -> "登录已过期，请重新登录"
+        "write_disabled" -> "路由器未开启管理写操作（需在路由器设置 panel.write_enabled=1）"
         "forbidden" -> "没有权限执行该操作"
         "confirm_required" -> "请输入 REBOOT 确认重启"
         "wifi_unsupported" -> "未检测到无线网卡"

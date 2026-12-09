@@ -56,7 +56,7 @@ const STATIONS_DIR = '/etc/prism-router/stations';
 /* 设备别名/分组/首次出现（prism-routerd 与 rpcd 共用的唯一权威文件，SPEC §10.1） */
 const DEVICES_FILE = env_or('PRISM_ROUTER_DEVICES_FILE', '/etc/prism-router/devices.json');
 const INIT_SCRIPT  = '/etc/init.d/prism-routerd';
-const VERSION      = '1.0.32';
+const VERSION      = '1.0.33';
 
 /* AP 绑定 / 命令（与 /www/cgi-bin/prism-router-ingest 的 AP 通道共用同一批文件）：
    ap-bind/<sha256(token)>.json   一次性绑定令牌（0600，10 分钟，最多 8 个待用）

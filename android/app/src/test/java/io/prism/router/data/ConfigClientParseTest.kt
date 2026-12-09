@@ -108,6 +108,10 @@ class ConfigClientParseTest {
         assertEquals("主机名不合法（1–63 位字母、数字或 -，首尾不能是 -）", ConfigClient.messageFor("invalid_hostname"))
         assertEquals("端口不合法（1–65535）", ConfigClient.messageFor("invalid_port"))
         assertEquals("登录已过期，请重新登录", ConfigClient.messageFor("unauthorized"))
+        assertEquals(
+            "路由器未开启管理写操作（需在路由器设置 panel.write_enabled=1）",
+            ConfigClient.messageFor("write_disabled")
+        )
         assertEquals("路由器正忙，请稍后重试", ConfigClient.messageFor("busy"))
         /* 未知码保留原值，避免把没见过的错误翻错。 */
         assertTrue(ConfigClient.messageFor("weird_error").contains("weird_error"))

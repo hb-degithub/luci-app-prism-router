@@ -41,8 +41,8 @@ fun PrismScaffold(
     content: @Composable (PaddingValues) -> Unit
 ) {
     /* 无条件创建，保证组合结构稳定；largeTitle=false 时不挂到顶栏即可。 */
-    val collapsingBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val scrollBehavior = if (largeTitle) collapsingBehavior else null
+    val pinnedBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val scrollBehavior = if (largeTitle) pinnedBehavior else null
     val nestedScrollModifier = if (scrollBehavior != null) {
         Modifier.nestedScroll(scrollBehavior.nestedScrollConnection)
     } else {

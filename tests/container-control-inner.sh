@@ -34,6 +34,7 @@ NFTLOG=/tmp/nft.log
 NFTLIST=/tmp/nft-listing.txt
 NFTFAIL=/tmp/nft-fail
 BRLAN=/tmp/brlan-address
+NFT_INC=/usr/share/nftables.d/chain-pre/forward/90-prism-router.nft
 CGI=/www/cgi-bin/prism-router-control
 TOKEN='ctl-gate-token-7f3a'
 BR_MAC='60:be:b4:04:32:ad'
@@ -200,6 +201,10 @@ PJ=$(F=/etc/prism-router/paused.json ucode -e '
   print(sprintf("%d|%s", d.v, join(",", d.paused ?? [])));' 2>/dev/null)
 [ "$PJ" = "1|$MAC2,$MAC1" ] && ok "paused.json v=1 且列出 2 个 MAC（$PJ）" || bad "paused.json 内容异常：$PJ"
 ls -A /etc/prism-router | grep -q '\.tmp\.' && bad "存在未清理的临时文件" || ok "没有临时文件残留"
+check "$NFT_INC" "root:root -rw-r--r--"
+grep -qxF "ether saddr $MAC1 counter drop comment \"prism-pause-$MAC1\"" "$NFT_INC" \
+  && grep -qxF "ether saddr $MAC2 counter drop comment \"prism-pause-$MAC2\"" "$NFT_INC" \
+  && ok "fw4 include 90-prism-router.nft 包含 2 条暂停规则" || bad "fw4 include 内容异常：$(cat "$NFT_INC" 2>/dev/null)"
 
 echo "=== 8. 重复 pause 幂等（不重复加规则）==="
 : > "$NFTLIST"; list_rule "$MAC1" 42
@@ -228,6 +233,12 @@ PJ=$(F=/etc/prism-router/paused.json ucode -e '
 call /tmp/d2.json POST '{"token":"'"$TOKEN"'","action":"resume","mac":"AA:BB:CC:DD:EE:FF"}'
 expect_status "重复 resume" /tmp/d2.json 200
 has_json /tmp/d2.json '"already": true' && ok "无规则时 resume → already=true" || bad "重复 resume：$(inspect /tmp/d2.json)"
+[ -f "$NFT_INC" ] && grep -qxF "ether saddr $MAC2 counter drop comment \"prism-pause-$MAC2\"" "$NFT_INC" \
+  && ! grep -qF "$MAC1" "$NFT_INC" \
+  && ok "resume $MAC1 后 fw4 include 只剩 $MAC2" || bad "resume 后 fw4 include 未更新"
+call /tmp/d3.json POST '{"token":"'"$TOKEN"'","action":"resume","mac":"'"$MAC2"'"}'
+expect_status "resume 最后一个设备 $MAC2" /tmp/d3.json 200
+[ ! -e "$NFT_INC" ] && ok "全部恢复后 fw4 include 90-prism-router.nft 已删除" || bad "全部恢复后 fw4 include 仍残留"
 
 echo "=== 10. list：从内核现查 ==="
 : > "$NFTLIST"; list_rule "$MAC1" 7; list_rule "$MAC2" 8
@@ -267,6 +278,8 @@ call /tmp/e4.json POST '{"token":"'"$TOKEN"'","action":"reboot","mac":"aa:bb:cc:
 expect_status "非法 action" /tmp/e4.json 400; expect_err "非法 action" /tmp/e4.json invalid_action
 call /tmp/e5.json POST '{"token":"'"$TOKEN"'","action":"apply","mac":"aa:bb:cc:dd:ee:ff"}'
 expect_status "HTTP 不允许 apply" /tmp/e5.json 400; expect_err "HTTP 不允许 apply" /tmp/e5.json invalid_action
+call /tmp/e5b.json POST '{"token":"'"$TOKEN"'","action":"clear","mac":"aa:bb:cc:dd:ee:ff"}'
+expect_status "HTTP 不允许 clear" /tmp/e5b.json 400; expect_err "HTTP 不允许 clear" /tmp/e5b.json invalid_action
 call /tmp/e6.json POST '{"token":'
 expect_status "坏 JSON" /tmp/e6.json 400; expect_err "坏 JSON" /tmp/e6.json invalid_json
 call /tmp/e7.json POST '[]'
@@ -314,6 +327,24 @@ RC=$(run_apply)
   && ok "apply 重放了 2 条暂停规则" || bad "apply 重放条数=$(count_prefix 'add rule inet fw4 forward ether saddr ')"
 grep -qxF "add rule inet fw4 forward ether saddr $MAC1 counter drop comment \"prism-pause-$MAC1\"" "$NFTLOG" \
   && ok "重放命令与 pause 完全一致（固定 argv）" || bad "重放命令不符：$(cat "$NFTLOG" | tr '\n' '|')"
+check "$NFT_INC" "root:root -rw-r--r--"
+grep -qxF "ether saddr $MAC1 counter drop comment \"prism-pause-$MAC1\"" "$NFT_INC" \
+  && grep -qxF "ether saddr $MAC2 counter drop comment \"prism-pause-$MAC2\"" "$NFT_INC" \
+  && ok "apply 同步生成 fw4 include 90-prism-router.nft" || bad "apply 未同步 fw4 include"
+
+echo "=== 15b. clear 清理（仅本机 root：清 nft 规则与 fw4 include，保留 paused.json）==="
+: > "$NFTLIST"; list_rule "$MAC1" 21; list_rule "$MAC2" 22
+: > "$NFTLOG"; rm -f "$NFTFAIL"
+RC=$(PRISM_ROUTER_BRLAN_ADDR="$BRLAN" PATH=/tmp/fakebin:/usr/sbin:/usr/bin:/sbin:/bin \
+  ucode "$CGI" clear >/tmp/clear.out 2>/tmp/clear.err; echo $?)
+[ "$RC" = "0" ] && ok "clear 退出码 0" || { bad "clear 退出码 $RC"; cat /tmp/clear.err; }
+[ ! -e "$NFT_INC" ] && ok "clear 删除了 fw4 include 90-prism-router.nft" || bad "clear 后 fw4 include 仍残留"
+grep -qxF 'delete rule inet fw4 forward handle 21' "$NFTLOG" \
+  && grep -qxF 'delete rule inet fw4 forward handle 22' "$NFTLOG" \
+  && ok "clear 按 handle 删除了内核中所有 prism-pause-* 规则" \
+  || bad "clear 未按 handle 删除规则：$(cat "$NFTLOG" | tr '\n' '|')"
+[ -f /etc/prism-router/paused.json ] && ok "clear 保留了 paused.json（重装/回滚不丢失）" \
+  || bad "clear 误删了 paused.json"
 
 : > "$NFTLIST"; list_rule "$MAC1" 11; list_rule "$MAC2" 12
 : > "$NFTLOG"; rm -f "$NFTFAIL"
@@ -380,9 +411,19 @@ grep -qiE 'flush|ruleset|delete table|add table' "$NFTLOG" && bad "出现破坏�
   || ok "没有 flush / ruleset / delete table 等破坏性命令"
 
 echo "=== 18. 卸载后系统目录仍然正常（回滚路径）==="
+mkdir -p "$(dirname "$NFT_INC")"
+printf 'ether saddr %s counter drop comment "prism-pause-%s"\n' "$MAC1" "$MAC1" > "$NFT_INC"
+crontab -l 2>/dev/null | grep -q 'prism-router/retention.uc' \
+  && ok "卸载前 crontab 存在 retention.uc 任务" || bad "安装后 crontab 缺少 retention.uc 任务"
 opkg remove luci-app-prism-router >/tmp/rm.log 2>&1 && ok "卸载成功" || { bad "卸载失败"; tail -5 /tmp/rm.log; }
 [ ! -e "$CGI" ] && ok "CGI 已随包移除" || bad "CGI 卸载后残留"
 [ ! -e /etc/init.d/prism-routerd ] && ok "init 已随包移除" || bad "init 卸载后残留"
+[ ! -e "$NFT_INC" ] && ok "卸载后 fw4 include 90-prism-router.nft 已清理" || bad "卸载后 fw4 include 仍残留"
+if crontab -l 2>/dev/null | grep -q 'prism-router/retention.uc'; then
+  bad "卸载后 crontab 仍残留 retention.uc 任务"
+else
+  ok "卸载后 crontab 已清理 retention.uc 任务"
+fi
 [ "$B_ETC" = "$(perm /etc)" ] && ok "卸载后 /etc 仍是 $B_ETC" || bad "卸载后 /etc 被改动"
 [ "$B_USR" = "$(perm /usr)" ] && ok "卸载后 /usr 仍是 $B_USR" || bad "卸载后 /usr 被改动"
 [ "$B_WWW" = "$(perm /www)" ] && ok "卸载后 /www 仍是 $B_WWW" || bad "卸载后 /www 被改动"

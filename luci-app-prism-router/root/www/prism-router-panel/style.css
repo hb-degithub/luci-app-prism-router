@@ -623,7 +623,6 @@ main:focus { outline: none; }
   display: flex;
   align-items: baseline;
   gap: 5px;
-  font-family: var(--mono);
   font-size: clamp(26px, 3.6vw, 44px);
   font-weight: 700;
   line-height: 1.05;
@@ -694,7 +693,6 @@ main:focus { outline: none; }
   align-items: baseline;
   gap: 4px;
   min-width: 0;
-  font-family: var(--mono);
   font-size: clamp(18px, 2vw, 24px);
   font-weight: 700;
   line-height: 1.15;
@@ -1158,9 +1156,9 @@ main:focus { outline: none; }
   width: 40px;
   height: 40px;
   padding: 0;
-  border: 1px solid transparent;
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: transparent;
+  background: var(--panel-2);
   color: var(--text-soft);
   cursor: pointer;
 }

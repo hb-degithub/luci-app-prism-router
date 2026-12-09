@@ -28,7 +28,7 @@ OUT="$ROOT/dist"; LEGACY=0
 # 版本可用环境变量覆盖（CI 按 Release tag 注入）；源码默认 1.0.22，
 # 与 Makefile / Android 默认版本保持一致。包名、opkg Version 与包内版本常量
 # 全部由同一个 VER 派生，避免出现“新 UI 却打包成旧版本”的漂移。
-VER="${PRISM_VER:-1.0.32}"; REL="${PRISM_REL:-1}"
+VER="${PRISM_VER:-1.0.33}"; REL="${PRISM_REL:-1}"
 # 随包 SDK 的 .so 是 musl x86_64；Architecture 必须与之一致，不能是 all。
 # PRISM_NO_PYLIB=1 生成不带 SDK 的 all 架构包：Webhook / 应用 API 仍可用，
 # 仅长连接不随包，供 ARM 等非 x86_64 设备安装。
@@ -383,16 +383,25 @@ exit 0
 POSTINST
 sed -i "s/@PKG_CONF_SHA@/$CNF_SHA/" "$W/_h"
 install -m 755 "$W/_h" "$D/control/postinst"
-hook '#!/bin/sh' '[ -n "${IPKG_INSTROOT:-}" ] && exit 0' \
-  '/etc/init.d/prism-router-feishu-ws stop >/dev/null 2>&1' \
-  '/etc/init.d/prism-router-feishu-ws disable >/dev/null 2>&1' \
-  '/etc/init.d/prism-router-panel stop >/dev/null 2>&1' \
-  '/etc/init.d/prism-router-panel disable >/dev/null 2>&1' \
-  '/etc/init.d/prism-routerd stop >/dev/null 2>&1' \
-  '/etc/init.d/prism-routerd disable >/dev/null 2>&1' \
-  'exit 0'
+cat > "$W/_h" <<'PRERM'
+#!/bin/sh
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 # 无 SDK 包没有该 init 脚本，prerm 引用会报错：加存在性判断
-sed -i "s#^\(/etc/init.d/prism-router-feishu-ws \)#[ -x /etc/init.d/prism-router-feishu-ws ] \&\& \1#" "$W/_h"
+if [ -x /etc/init.d/prism-router-feishu-ws ]; then
+	/etc/init.d/prism-router-feishu-ws stop >/dev/null 2>&1
+	/etc/init.d/prism-router-feishu-ws disable >/dev/null 2>&1
+fi
+/etc/init.d/prism-router-panel stop >/dev/null 2>&1
+/etc/init.d/prism-router-panel disable >/dev/null 2>&1
+/etc/init.d/prism-routerd stop >/dev/null 2>&1
+/etc/init.d/prism-routerd disable >/dev/null 2>&1
+[ -x /www/cgi-bin/prism-router-control ] && /www/cgi-bin/prism-router-control clear >/dev/null 2>&1 || true
+rm -f /usr/share/nftables.d/chain-pre/forward/90-prism-router.nft 2>/dev/null || true
+if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q 'prism-router/retention.uc'; then
+	( crontab -l 2>/dev/null | grep -v 'prism-router/retention.uc' || true ) | crontab - 2>/dev/null || true
+fi
+exit 0
+PRERM
 install -m 755 "$W/_h" "$D/control/prerm"
 pack "$D" "luci-app-prism-router_${VER}-${REL}_${ARCH}"
 

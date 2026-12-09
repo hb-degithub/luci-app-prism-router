@@ -1,17 +1,19 @@
 # 棱镜路由 · Android 原生客户端
 
-Kotlin + Jetpack Compose 原生应用（**不含 WebView**），只读展示路由器「棱镜路由」面板的数据。
+Kotlin + Jetpack Compose 原生应用（**不含 WebView**），默认只读展示路由器「棱镜路由」面板的数据；在路由器开启写权限并使用 root 管理密码登录后，也支持家长控制与常用网络配置。
 
 ## 功能
 
-- 概览：上下行实时速率、今日/本月流量、在线设备、Clash 连接数、24 点速率折线（Canvas 自绘）、节点/出口占比、健康与告警
-- 设备：按名称/MAC/IP 搜索、接入方式、上下行速率、累计流量
+- 概览：上下行实时速率、今日/本月流量、在线设备、Clash 连接数、采样速率折线（Canvas 自绘）、节点/出口占比、健康与告警
+- 设备：按名称/MAC/IP 搜索、接入方式、上下行速率、累计流量；详情页支持家长控制（暂停/恢复上网，需路由器开启 `panel.write_enabled=1` 与访问令牌）
 - 应用：按域名的流量 Top、链路与设备数
+- 网络：拓扑、副节点与 AP 状态/控制
+- 配置与管理（可选，需 `panel.write_enabled=1` 并以 root 密码登录管理员）：修改 LAN / WAN / DHCP / 系统 / 端口转发（改前自动备份、支持回滚）、重启路由器、无线开关
 - 设置：面板地址（默认 `http://192.168.100.1:8099`）、访问令牌、刷新间隔（5–300 秒）、测试连接
 - 关于：分别显示 **App 版本** 与 **路由器插件版本**；检查更新直接请求 GitHub Releases，
   **不依赖路由器在线**，只比较 App 版本，APK 下载交给系统浏览器 / 下载器
 
-数据来自路由器的只读 API `/cgi-bin/panel-api?what=state`，应用不修改任何路由器配置。
+只读监控数据来自路由器的 `/cgi-bin/panel-api`；写操作（家长控制、网络配置与系统管理）分别由 `/cgi-bin/prism-router-control` 与 `/cgi-bin/prism-router-admin` 保护，默认关闭。
 
 ## 构建
 
@@ -32,8 +34,8 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 App 版本唯一来源是 `android/version.properties`：
 
 ```properties
-versionName=1.0.9
-versionCode=10009
+versionName=1.0.10
+versionCode=10010
 ```
 
 - `versionCode` 固定为 `major*10000 + minor*100 + patch`，minor / patch 必须 < 100，

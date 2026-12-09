@@ -45,11 +45,6 @@ val PrismDownloadLight = PrismBrand
 /** 深色主题下的下载方向色（比品牌色更亮，避免深底发闷）。 */
 val PrismDownloadDark = PrismBrandOnDark
 
-/** 旧屏幕仍在直接引用的语义色（保持历史视觉不变，新代码请用 LocalPrismSemanticColors）。 */
-val PrismGoodLegacy = Color(0xFF00B96B)
-val PrismWarnLegacy = Color(0xFFFF6F00)
-val PrismSubTextLegacy = Color(0xFF8A8F98)
-
 /**
  * 设计系统补充语义色。
  *

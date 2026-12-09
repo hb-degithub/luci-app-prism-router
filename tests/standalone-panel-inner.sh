@@ -669,9 +669,34 @@ sysreq GET ""
 [ "$(syscode)" = "200 OK" ] && [ "$(sysjson 'type(d.hostname)=="string"')" = "1" ] \
   && ok "缺省 what -> system（200 且含 hostname）" || bad "缺省 what 未回退到 system"
 
-echo "=== 21. 管理员 CGI（prism-router-admin）：安装 / 语法 / 未认证 401 / 登录缺密码 400 ==="
+echo "=== 21. 管理员 CGI（prism-router-admin）：默认关闭 403 / 语法 / 未认证 401 / 登录缺密码 400 ==="
 check "$ADMIN" "root:root -rwxr-xr-x"
 ucode -c "$ADMIN" >/dev/null 2>&1 && ok "admin CGI ucode -c 通过" || bad "admin CGI 语法错误"
+# 默认 panel.write_enabled=0：登录与只读查询一律返回 403 write_disabled
+raw=$(env REQUEST_METHOD=GET QUERY_STRING="action=system" ucode "$ADMIN" 2>/dev/null | tr -d '\r')
+[ "$(printf '%s\n' "$raw" | head -n 1)" = "Status: 403 Forbidden" ] \
+  && printf '%s\n' "$raw" | grep -Eq '"error":[[:space:]]*"write_disabled"' \
+  && ok "默认 write_enabled=0：GET action=system -> 403 write_disabled" \
+  || bad "默认 write_enabled=0 GET system -> [$(printf '%s\n' "$raw" | head -n 1)]"
+raw=$(env REQUEST_METHOD=GET QUERY_STRING="action=config" ucode "$ADMIN" 2>/dev/null | tr -d '\r')
+[ "$(printf '%s\n' "$raw" | head -n 1)" = "Status: 403 Forbidden" ] \
+  && printf '%s\n' "$raw" | grep -Eq '"error":[[:space:]]*"write_disabled"' \
+  && ok "默认 write_enabled=0：GET action=config -> 403 write_disabled" \
+  || bad "默认 write_enabled=0 GET config -> [$(printf '%s\n' "$raw" | head -n 1)]"
+raw=$(printf '{"action":"login","password":"x"}' | env REQUEST_METHOD=POST CONTENT_LENGTH=31 ucode "$ADMIN" 2>/dev/null | tr -d '\r')
+[ "$(printf '%s\n' "$raw" | head -n 1)" = "Status: 403 Forbidden" ] \
+  && printf '%s\n' "$raw" | grep -Eq '"error":[[:space:]]*"write_disabled"' \
+  && ok "默认 write_enabled=0：POST login -> 403 write_disabled" \
+  || bad "默认 write_enabled=0 POST login -> [$(printf '%s\n' "$raw" | head -n 1)]"
+# 老配置（缺少 write_enabled 选项）同样按关闭处理
+UCI delete prism-router.panel.write_enabled; uci commit prism-router
+raw=$(env REQUEST_METHOD=GET QUERY_STRING="action=system" ucode "$ADMIN" 2>/dev/null | tr -d '\r')
+[ "$(printf '%s\n' "$raw" | head -n 1)" = "Status: 403 Forbidden" ] \
+  && printf '%s\n' "$raw" | grep -Eq '"error":[[:space:]]*"write_disabled"' \
+  && ok "老配置缺 write_enabled：GET action=system -> 403 write_disabled" \
+  || bad "老配置缺 write_enabled -> [$(printf '%s\n' "$raw" | head -n 1)]"
+# 开启 write_enabled=1 后放行至认证与参数校验
+UCI set prism-router.panel.write_enabled='1'; uci commit prism-router
 raw=$(env REQUEST_METHOD=GET QUERY_STRING="action=system" ucode "$ADMIN" 2>/dev/null | tr -d '\r')
 [ "$(printf '%s\n' "$raw" | head -n 1)" = "Status: 401 Unauthorized" ] \
   && ok "GET action=system 未带 token -> 401" || bad "admin GET 未认证 -> [$(printf '%s\n' "$raw" | head -n 1)]"
@@ -921,12 +946,59 @@ echo "--- 22.10 方法 / token 边界"
 areq GET "action=config_set&token=$TOKEN"
 [ "$(acode)" = "405 Method Not Allowed" ] && [ "$(ajson 'd.error=="method_not_allowed"')" = "1" ] \
   && ok "GET 写 action -> 405（不执行）" || bad "GET 写 action -> [$(acode)] $(cat "$AB")"
+areq GET "action=reboot&token=$TOKEN"
+[ "$(acode)" = "405 Method Not Allowed" ] && [ "$(ajson 'd.error=="method_not_allowed"')" = "1" ] \
+  && ok "GET action=reboot -> 405" || bad "GET reboot -> [$(acode)] $(cat "$AB")"
+areq GET "action=wifi_toggle&token=$TOKEN"
+[ "$(acode)" = "405 Method Not Allowed" ] && [ "$(ajson 'd.error=="method_not_allowed"')" = "1" ] \
+  && ok "GET action=wifi_toggle -> 405" || bad "GET wifi_toggle -> [$(acode)] $(cat "$AB")"
 areq POST "" "{\"action\":\"config\",\"token\":\"$TOKEN\"}"
 [ "$(acode)" = "405 Method Not Allowed" ] && ok "POST 只读 config -> 405" \
   || bad "POST config -> [$(acode)] $(cat "$AB")"
 areq POST "" "{\"action\":\"config_set\",\"token\":\"00000000000000000000000000000000\",\"section\":\"lan\",\"confirm\":\"APPLY\",\"options\":{\"dns\":[\"1.1.1.1\"]}}"
 [ "$(acode)" = "401 Unauthorized" ] && [ "$(ajson 'd.error=="unauthorized"')" = "1" ] \
   && ok "写 action 错误 token -> 401" || bad "写 action 错误 token -> [$(acode)] $(cat "$AB")"
+
+echo "--- 22.11 登录失败并发限速（同 IP 每分钟最多 5 次）"
+rm -f /tmp/prism-router/admin-rate/192.0.2.99* /tmp/rate-*.out
+RATE_BODY='{"action":"login","username":"prismtest","password":"wrong-password"}'
+RATE_LEN=$(printf '%s' "$RATE_BODY" | wc -c | tr -d ' ')
+RATE_PIDS=""
+i=1
+while [ "$i" -le 8 ]; do
+  (
+    printf '%s' "$RATE_BODY" | env REQUEST_METHOD=POST CONTENT_LENGTH="$RATE_LEN" \
+      REMOTE_ADDR=192.0.2.99 ucode "$ADMIN" 2>/dev/null | tr -d '\r' > "/tmp/rate-$i.out"
+  ) &
+  RATE_PIDS="$RATE_PIDS $!"
+  i=$((i+1))
+done
+for p in $RATE_PIDS; do
+  wait "$p" 2>/dev/null || true
+done
+RATE_400=0; RATE_429=0
+i=1
+while [ "$i" -le 8 ]; do
+  rc_line=$(head -n 1 "/tmp/rate-$i.out" 2>/dev/null)
+  case "$rc_line" in
+    "Status: 400 Bad Request") RATE_400=$((RATE_400+1)) ;;
+    "Status: 429 Too Many Requests") RATE_429=$((RATE_429+1)) ;;
+  esac
+  i=$((i+1))
+done
+if [ "$RATE_400" -le 5 ] && [ "$RATE_429" -ge 3 ] && [ "$((RATE_400 + RATE_429))" -eq 8 ]; then
+  ok "并发 8 次错密登录：400=$RATE_400（≤5），429=$RATE_429（≥3）"
+else
+  bad "并发限速失灵：400=$RATE_400 429=$RATE_429（期望 400≤5 且 429≥3）"
+fi
+
+# 恢复 write_enabled 默认值
+if [ -n "$ORIG_WRITE" ]; then
+  UCI set prism-router.panel.write_enabled="$ORIG_WRITE"
+else
+  UCI delete prism-router.panel.write_enabled
+fi
+uci commit prism-router
 
 echo "=== 23. 系统目录权限未被改动 ==="
 [ "$B_ETC" = "$(perm /etc)" ] && ok "/etc 未变" || bad "/etc 被改动"

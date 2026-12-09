@@ -23,7 +23,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism-router
-PKG_VERSION:=1.0.32
+PKG_VERSION:=1.0.33
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-2.0-only
@@ -204,6 +204,11 @@ define Package/luci-app-prism-router/prerm
 	/etc/init.d/prism-router-panel disable >/dev/null 2>&1
 	/etc/init.d/prism-routerd stop >/dev/null 2>&1
 	/etc/init.d/prism-routerd disable >/dev/null 2>&1
+	[ -x /www/cgi-bin/prism-router-control ] && /www/cgi-bin/prism-router-control clear >/dev/null 2>&1 || true
+	rm -f /usr/share/nftables.d/chain-pre/forward/90-prism-router.nft 2>/dev/null || true
+	if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q 'prism-router/retention.uc'; then
+		( crontab -l 2>/dev/null | grep -v 'prism-router/retention.uc' || true ) | crontab - 2>/dev/null || true
+	fi
 }
 exit 0
 endef

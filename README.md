@@ -69,7 +69,7 @@
 原生扩展，架构不再是 `all`）：
 
 ```sh
-opkg install luci-app-prism-router_1.0.23-1_x86_64.ipk
+opkg install luci-app-prism-router_1.0.33-1_x86_64.ipk
 /etc/init.d/prism-routerd enable
 /etc/init.d/prism-routerd restart
 ```
@@ -171,7 +171,7 @@ App 与插件使用不同的 tag，互不覆盖版本：
 
 ```sh
 # 1) 路由器插件发版：只构建 ipk，不带 APK
-git tag v1.0.32 && git push origin v1.0.32
+git tag v1.0.33 && git push origin v1.0.33
 
 # 2) Android App 发版：先改 android/version.properties，再打 app-v 前缀的 tag
 #    CI 只构建 APK，并校验 versionName / versionCode 与 tag、APK badging 一致

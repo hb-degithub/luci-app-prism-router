@@ -6,11 +6,13 @@
 // LAN/WAN/DHCP/系统标识与防火墙端口转发（redirect），而不是拿到 shell。
 //
 // 安全边界：
+//   * 默认关闭：UCI `prism-router.panel.write_enabled` 必须为 `'1'`，否则所有请求一律
+//     返回 403 {"error":"write_disabled"}（不验证密码、不校验 token）。
 //   * 密码只用于与 /etc/shadow 的哈希比较（openssl passwd -1/-5/-6 + 相同 salt），
 //     绝不进 argv/日志；比较后立即丢弃。
 //   * 登录成功签发 32 hex 管理 token（/tmp/prism-router/admin/<token>.json，0600，
 //     目录 0700，30 分钟 TTL）；写操作必须带有效 token（Bearer 或 body.token）。
-//   * 失败限速：同 IP 每分钟最多 5 次（/tmp/prism-router/admin-rate/<ip>）。
+//   * 失败限速：同 IP 每分钟最多 5 次（/tmp/prism-router/admin-rate/<ip>），持排他锁防并发绕过。
 //   * 所有外部命令参数固定；radio 只允许 ^radio[0-9]+$；confirm 只接受字面量 REBOOT/APPLY。
 //   * 配置写入只经 ucode 的 uci cursor API，绝不把请求内容拼进 shell；popen 只用于
 //     固定路径的 reload 命令与固定目录的 ls。
@@ -33,7 +35,7 @@ const RATE_WINDOW = 60;
 /* 允许通过 API 修改的配置段：section -> /etc/config/<config>。lan/wan 共用 network 备份。 */
 const CONFIG_SECTIONS = ['lan', 'wan', 'dhcp', 'system'];
 const SECTION_CONFIG = { lan: 'network', wan: 'network', dhcp: 'dhcp', system: 'system' };
-const WRITE_ACTIONS = ['config_set', 'redirect_add', 'redirect_del', 'config_rollback'];
+const WRITE_ACTIONS = ['reboot', 'wifi_toggle', 'config_set', 'redirect_add', 'redirect_del', 'config_rollback'];
 
 /* fs/uci 不是 ucode 的全局模块；不 require 的话所有文件/管道调用都会抛 ReferenceError。 */
 const fs = require('fs');
@@ -112,6 +114,27 @@ function read_token_from_header() {
 	return m ? m[1] : null;
 }
 
+function rate_lock_open(ip) {
+	ensure_tree(STATE_DIR, 0700);
+	ensure_tree(RATE_DIR, 0700);
+	let lp = RATE_DIR + '/' + ip + '.lock';
+	try {
+		let fd = fs.open(lp, 'a', 0600);
+		if (fd == null) return null;
+		try { fs.chmod(lp, 0600); } catch (e) { }
+		fd.lock('x');
+		return fd;
+	} catch (e) {
+		return null;
+	}
+}
+
+function rate_lock_close(fd) {
+	if (fd == null) return;
+	try { fd.lock('u'); } catch (e) { }
+	try { fd.close(); } catch (e) { }
+}
+
 function rate_check(ip) {
 	ensure_tree(RATE_DIR, 0700);
 	let f = RATE_DIR + '/' + ip;
@@ -129,8 +152,29 @@ function rate_hit(ip) {
 	try { if (fs.stat(f)) list = json(fs.readfile(f)) ?? []; } catch (e) { list = []; }
 	list = filter(list, function(x) { return type(x) == 'int' && t - x < RATE_WINDOW; });
 	push(list, t);
-	fs.writefile(f, sprintf('%J', list));
-	try { fs.chmod(f, 0600); } catch (e) { }
+	let rnd = '';
+	let raw = null;
+	try { raw = fs.readfile('/dev/urandom', 4); } catch (e) { raw = null; }
+	if (raw != null) for (let i = 0; i < 4; i++) rnd += sprintf('%02x', ord(substr(raw, i, 1)));
+	if (rnd == '') rnd = sprintf('%d', t);
+	let tmp = f + '.tmp.' + rnd;
+	try {
+		let wf = fs.open(tmp, 'wx', 0600);
+		if (wf != null) {
+			wf.write(sprintf('%J', list));
+			wf.close();
+			fs.chmod(tmp, 0600);
+			fs.rename(tmp, f);
+			fs.chmod(f, 0600);
+			return;
+		}
+	} catch (e) {
+		try { fs.unlink(tmp); } catch (e2) { }
+	}
+	try {
+		fs.writefile(f, sprintf('%J', list));
+		fs.chmod(f, 0600);
+	} catch (e) { }
 }
 
 function valid_token(tok) {
@@ -225,13 +269,24 @@ function do_login(body) {
 	let pw = (type(body) == 'object' && type(body.password) == 'string') ? body.password : '';
 	if (pw == '') { out(400, 'Bad Request', { error: 'bad_request' }); return; }
 	let ip = rate_key();
-	if (rate_check(ip) >= RATE_MAX) { out(429, 'Too Many Requests', { error: 'rate_limited' }); return; }
-
-	if (!check_password(user, pw)) {
-		rate_hit(ip);
-		out(400, 'Bad Request', { error: 'bad_credentials' });
+	let lfd = rate_lock_open(ip);
+	let limited = false;
+	let ok_pw = false;
+	try {
+		if (rate_check(ip) >= RATE_MAX) {
+			limited = true;
+		} else {
+			ok_pw = check_password(user, pw);
+			if (!ok_pw) rate_hit(ip);
+		}
+	} catch (e) {
+		rate_lock_close(lfd);
+		out(500, 'Internal Server Error', { error: 'internal' });
 		return;
 	}
+	rate_lock_close(lfd);
+	if (limited) { out(429, 'Too Many Requests', { error: 'rate_limited' }); return; }
+	if (!ok_pw) { out(400, 'Bad Request', { error: 'bad_credentials' }); return; }
 	ensure_tree(STATE_DIR, 0700);
 	ensure_tree(ADMIN_DIR, 0700);
 	let tok = gen_token();
@@ -866,6 +921,8 @@ function restart_dnsmasq() {
 
 function firewall_reload() {
 	run_cmd('/etc/init.d/firewall reload');
+	if (fs.stat('/www/cgi-bin/prism-router-control'))
+		run_cmd('/www/cgi-bin/prism-router-control apply');
 }
 
 function apply_hostname(name) {
@@ -1210,10 +1267,27 @@ function opt_query(name) {
 	return '';
 }
 
+/* 只有 UCI prism-router.panel.write_enabled 明确为 '1' 时才开启，否则全部 403。 */
+function write_enabled() {
+	try {
+		let c = uci_cursor();
+		let v = c.get('prism-router', 'panel', 'write_enabled');
+		return (type(v) == 'string' && trim(v) == '1');
+	} catch (e) {
+		return false;
+	}
+}
+
 function main() {
 	/* 基本卫生：请求体上限、未知方法拒。 */
 	let method = env('REQUEST_METHOD');
 	if (method != 'GET' && method != 'POST') { out(405, 'Method Not Allowed', { error: 'method_not_allowed' }); return; }
+
+	/* 总开关：默认关闭，避免在 panel.write_enabled=0 时暴露密码登录和配置接口。 */
+	if (!write_enabled()) {
+		out(403, 'Forbidden', { error: 'write_disabled' });
+		return;
+	}
 
 	let body = (method == 'POST') ? read_body() : {};
 	if (method == 'POST' && type(body) != 'object') { out(400, 'Bad Request', { error: 'bad_request' }); return; }

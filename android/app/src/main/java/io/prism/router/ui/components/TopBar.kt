@@ -8,7 +8,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MediumTopAppBar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarColors
@@ -23,14 +22,10 @@ import androidx.compose.ui.unit.dp
 import io.prism.router.ui.theme.PrismSize
 
 /**
- * 统一顶栏（紧凑可折叠）。
+ * 统一顶栏（紧凑单行）。
  *
- * - [scrollBehavior] 非空时使用 Material3 的 [MediumTopAppBar]：展开 112dp、
- *   滚动后折叠为 64dp。相比旧版 LargeTopAppBar（展开约 152dp），首屏少掉一大块
- *   空白，但「大标题 → 小标题」的折叠机制保留；
- * - 为空时使用普通 TopAppBar（设置子页等二级页面）；
- * - 标题固定 TitleLarge（22sp），副标题 12sp 放在同一列，折叠后自动隐藏，
- *   不会在 64dp 内挤两行。
+ * 统一使用 64dp 单行 [TopAppBar]：去掉旧版大标题顶栏上方多余空白，
+ * 滚动时通过 [scrollBehavior] 自动切换为 `scrolledContainerColor` 保持层次。
  *
  * 状态栏透明由 Activity 的 edge-to-edge 负责，这里只依赖 TopAppBar 默认的
  * windowInsets（会为状态栏留出高度），不做额外 padding，避免二次叠加。
@@ -49,9 +44,7 @@ fun PrismTopBar(
         scrolledContainerColor = MaterialTheme.colorScheme.surface
     )
 ) {
-    /* 折叠后只保留标题，副标题在展开态出现，避免 64dp 内挤两行。 */
-    val collapsedFraction = scrollBehavior?.state?.collapsedFraction ?: 0f
-    val showSubtitle = subtitle != null && (scrollBehavior == null || collapsedFraction < 0.55f)
+    val showSubtitle = !subtitle.isNullOrBlank()
 
     val titleContent: @Composable () -> Unit = {
         Column {
@@ -74,24 +67,14 @@ fun PrismTopBar(
         }
     }
 
-    if (scrollBehavior != null) {
-        MediumTopAppBar(
-            title = titleContent,
-            modifier = modifier,
-            navigationIcon = navigationIcon ?: {},
-            actions = actions,
-            colors = colors,
-            scrollBehavior = scrollBehavior
-        )
-    } else {
-        TopAppBar(
-            title = titleContent,
-            modifier = modifier,
-            navigationIcon = navigationIcon ?: {},
-            actions = actions,
-            colors = colors
-        )
-    }
+    TopAppBar(
+        title = titleContent,
+        modifier = modifier,
+        navigationIcon = navigationIcon ?: {},
+        actions = actions,
+        colors = colors,
+        scrollBehavior = scrollBehavior
+    )
 }
 
 /**

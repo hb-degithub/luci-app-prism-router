@@ -31,7 +31,11 @@
 //     绝不写 token；只保留最近 200 行。列表只读，不写审计。
 //   * 持久化：/etc/prism-router/paused.json（0600，原子写）
 //         {"v":1,"paused":["AA:BB:CC:DD:EE:FF", ...]}
-//     仅用于重启后重放；list 永远从内核现查，不读这个文件。
+//     同时同步 fw4 include /usr/share/nftables.d/chain-pre/forward/90-prism-router.nft
+//     （0644，原子写；列表为空时删除该文件），保证 fw4 reload 后暂停规则不丢失。
+//     list 永远从内核现查，不读这个文件。
+//   * `clear` 同样不是 HTTP action：仅供本机 root（如 prerm 卸载前）清理
+//     fw4 include 与内核中的全部 prism-pause-* 规则，同时保留 paused.json 供重装/回滚。
 //
 // ───────────────────────── HTTP 契约 ─────────────────────────
 //   POST /cgi-bin/prism-router-control
@@ -75,6 +79,7 @@ const AUDIT_MAX_LINES = 200;
 const AUDIT_MAX_BYTES = 65536;      /* 只读尾部，防止被外部灌成巨型文件 */
 
 const MODE_600 = 384;               /* 0o600 */
+const MODE_644 = 420;               /* 0o644 */
 const MODE_755 = 493;               /* 0o755 */
 
 const COMMENT_PREFIX = 'prism-pause-';
@@ -99,6 +104,8 @@ function env_or(name, fallback) {
 }
 
 const BRLAN_ADDR_FILE = env_or('PRISM_ROUTER_BRLAN_ADDR', '/sys/class/net/br-lan/address');
+const NFT_INCLUDE_BASE = '/usr/share/nftables.d';
+const NFT_INCLUDE_FILE = env_or('PRISM_ROUTER_NFT_INCLUDE', `${NFT_INCLUDE_BASE}/chain-pre/forward/90-prism-router.nft`);
 
 let _seq = 0;
 
@@ -271,18 +278,15 @@ function ensure_state_dir() {
 	return st != null && st.type == 'directory' && st.uid == 0 && st.gid == 0;
 }
 
-/* 临时文件 + rename 原子写；open(..., 'wx', 0600) 保证创建瞬间就是 0600，
+/* 临时文件 + rename 原子写；open(..., 'wx', mode) 保证创建瞬间权限受控，
    且目标已存在（含预置符号链接）时直接失败，不跟随写入。 */
-function write_atomic(path, content) {
-	if (!ensure_state_dir())
-		return false;
-
+function write_atomic_file(path, content, mode) {
 	const tmp = sprintf('%s.tmp.%d.%d.%d', path, int(time()), _seq++, int(time() * 1000) % 1000);
 	const body = `${content}`;
 	let fd = null;
 
 	try {
-		fd = open(tmp, 'wx', MODE_600);
+		fd = open(tmp, 'wx', mode);
 
 		if (fd == null)
 			return false;
@@ -305,11 +309,11 @@ function write_atomic(path, content) {
 			return false;
 		}
 
-		try { chmod(tmp, MODE_600); } catch (e) { }
+		try { chmod(tmp, mode); } catch (e) { }
 		try { chown(tmp, 0, 0); } catch (e) { }
 
 		if (rename(tmp, path)) {
-			try { chmod(path, MODE_600); } catch (e) { }
+			try { chmod(path, mode); } catch (e) { }
 			return true;
 		}
 	}
@@ -320,6 +324,13 @@ function write_atomic(path, content) {
 	try { unlink(tmp); } catch (e) { }
 
 	return false;
+}
+
+function write_atomic(path, content) {
+	if (!ensure_state_dir())
+		return false;
+
+	return write_atomic_file(path, content, MODE_600);
 }
 
 /* 审计只写 MAC/action/result，绝不写 token。最多保留最近 200 行。 */
@@ -395,8 +406,99 @@ function read_paused() {
 	return out;
 }
 
+/* 逐段确保目录为真实 root:root 目录（lstat 不跟随符号链接）。 */
+function ensure_dir_tree(dir) {
+	let cur = '';
+
+	for (let part in split(dir, '/')) {
+		if (!length(part))
+			continue;
+
+		cur += `/${part}`;
+
+		let st = null;
+
+		try { st = lstat(cur); } catch (e) { st = null; }
+
+		if (st != null) {
+			if (st.type != 'directory' || st.uid != 0 || st.gid != 0)
+				return false;
+
+			continue;
+		}
+
+		try { mkdir(cur, MODE_755); } catch (e) { return false; }
+
+		try { chmod(cur, MODE_755); } catch (e) { }
+		try { chown(cur, 0, 0); } catch (e) { }
+
+		try { st = lstat(cur); } catch (e) { st = null; }
+
+		if (st == null || st.type != 'directory' || st.uid != 0 || st.gid != 0)
+			return false;
+	}
+
+	return length(cur) > 0;
+}
+
+/* 同步 fw4 include 片段：有暂停设备时生成 90-prism-router.nft，空列表时删除。 */
+function sync_nft_include(list) {
+	const clean = [];
+
+	if (type(list) == 'array') {
+		for (let item in list) {
+			const mac = norm_mac(item);
+
+			if (length(mac) == 0 || length(protect_reason(mac)) > 0)
+				continue;
+
+			if (!list_has(clean, mac))
+				push(clean, mac);
+		}
+	}
+
+	if (length(clean) == 0) {
+		try { unlink(NFT_INCLUDE_FILE); } catch (e) { }
+		return true;
+	}
+
+	const slash = rindex(NFT_INCLUDE_FILE, '/');
+
+	if (slash <= 0)
+		return false;
+
+	const dir = substr(NFT_INCLUDE_FILE, 0, slash);
+
+	/* 默认路径仅在 fw4 的 /usr/share/nftables.d 已存在且为 root:root 目录时写入。 */
+	if (substr(NFT_INCLUDE_FILE, 0, length(NFT_INCLUDE_BASE) + 1) == `${NFT_INCLUDE_BASE}/`) {
+		let base_st = null;
+
+		try { base_st = lstat(NFT_INCLUDE_BASE); } catch (e) { base_st = null; }
+
+		if (base_st == null || base_st.type != 'directory' || base_st.uid != 0 || base_st.gid != 0)
+			return false;
+	}
+
+	if (!ensure_dir_tree(dir))
+		return false;
+
+	const lines = [ '# Managed by prism-router-control; do not edit manually.' ];
+
+	for (let mac in sort(clean))
+		push(lines, sprintf('ether saddr %s counter drop comment "%s%s"', mac, COMMENT_PREFIX, mac));
+
+	return write_atomic_file(NFT_INCLUDE_FILE, `${join('\n', lines)}\n`, MODE_644);
+}
+
 function save_paused(list) {
-	return write_atomic(STATE_FILE, sprintf('%J\n', { v: 1, paused: sort(list) }));
+	const sorted = sort(list);
+
+	if (!write_atomic(STATE_FILE, sprintf('%J\n', { v: 1, paused: sorted })))
+		return false;
+
+	sync_nft_include(sorted);
+
+	return true;
 }
 
 // ───────────────────────────── forward 链解析 ─────────────────────────────
@@ -731,6 +833,8 @@ function cli_apply() {
 
 	const want = read_paused();
 
+	sync_nft_include(want);
+
 	if (length(want) == 0)
 		return 0;
 
@@ -755,19 +859,56 @@ function cli_apply() {
 	return (failed == 0) ? 0 : 1;
 }
 
+/* 卸载 / 本机清理：移除 fw4 include 与内核中全部 prism-pause-* 规则，但保留 paused.json。 */
+function cli_clear() {
+	if (root_uid() != 0) {
+		try { stderr.write('prism-router-control: clear must run as root\n'); } catch (e) { }
+		return 1;
+	}
+
+	sync_nft_include([]);
+
+	const listing = nft_list();
+
+	if (listing == null)
+		return 1;
+
+	const entries = paused_entries(listing);
+	let failed = 0;
+
+	for (let entry in entries) {
+		const r = nft_delete(entry.handle);
+
+		if (r.code != 0) {
+			audit('clear', entry.mac, 'failed');
+			failed++;
+			continue;
+		}
+
+		audit('clear', entry.mac, 'ok');
+	}
+
+	return (failed == 0) ? 0 : 1;
+}
+
 // ───────────────────────────── 主流程 ─────────────────────────────
 
 function main() {
 	const method = trim(text(getenv('REQUEST_METHOD'), ''));
 
-	/* 没有 REQUEST_METHOD = 本机命令行调用；只认 `apply`，别的参数直接拒绝。 */
+	/* 没有 REQUEST_METHOD = 本机命令行调用；只认 `apply` / `clear`，别的参数直接拒绝。 */
 	if (length(method) == 0) {
 		const argv = ARGV;
 
-		if (type(argv) == 'array' && length(argv) > 0 && `${argv[0]}` == 'apply')
-			return cli_apply();
+		if (type(argv) == 'array' && length(argv) > 0) {
+			if (`${argv[0]}` == 'apply')
+				return cli_apply();
 
-		try { stderr.write('usage: prism-router-control apply   (local root only)\n'); } catch (e) { }
+			if (`${argv[0]}` == 'clear')
+				return cli_clear();
+		}
+
+		try { stderr.write('usage: prism-router-control apply|clear   (local root only)\n'); } catch (e) { }
 
 		return 2;
 	}

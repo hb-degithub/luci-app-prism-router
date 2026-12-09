@@ -221,16 +221,15 @@ fun OverviewScreen(
 /* ───────────────────────── 顶栏 ───────────────────────── */
 
 /**
- * 顶栏副标题：「服务状态 · 更新于 HH:mm:ss」。
- *
- * 离线时强调缓存时间（离线于 / 更新于都指快照时间），避免把旧数据当成实时值。
+ * 顶栏副标题：已有数据时显示当前路由器名称（状态与更新时间交由正文的紧凑状态行承担）；
+ * 尚未拿到数据时才展示连接状态。
  */
-private fun overviewSubtitle(ui: UiState): String {
-    val state = ui.state
+private fun overviewSubtitle(ui: UiState): String? {
+    if (ui.state != null) {
+        return ui.servers.getOrNull(ui.activeIndex)?.displayName?.takeIf { it.isNotBlank() }
+    }
     val status = when {
         ui.offline -> "离线数据"
-        state != null && state.running -> "服务运行中"
-        state != null -> "服务已停止"
         ui.error != null -> "连接失败"
         else -> "正在连接路由器"
     }
@@ -595,7 +594,7 @@ private fun SpeedHeroCard(ui: UiState, state: PanelState) {
                 )
             }
 
-            if (ui.rxHistory.isNotEmpty() || ui.txHistory.isNotEmpty()) {
+            if (maxOf(ui.rxHistory.size, ui.txHistory.size) >= 2) {
                 Spacer(Modifier.height(PrismSpacing.md))
                 RateSparkline(
                     rx = ui.rxHistory,
@@ -619,12 +618,12 @@ private fun SpeedHeroCard(ui: UiState, state: PanelState) {
             Spacer(Modifier.height(PrismSpacing.md))
             Row(Modifier.fillMaxWidth()) {
                 HeroMetric(
-                    label = "本次下载",
+                    label = "累计下载",
                     value = fmtBytes(totals.rx),
                     modifier = Modifier.weight(1f)
                 )
                 HeroMetric(
-                    label = "本次上传",
+                    label = "累计上传",
                     value = fmtBytes(totals.tx),
                     modifier = Modifier.weight(1f)
                 )
@@ -697,7 +696,7 @@ private fun RateColumn(
             )
         }
         Text(
-            text = fmtKiB(rate),
+            text = "${fmtBytes(rate)}/s",
             style = MaterialTheme.typography.labelSmall.tabular(),
             color = scheme.onSurfaceVariant,
             maxLines = 1
@@ -1798,10 +1797,6 @@ private fun fmtMbpsValue(bytesPerSec: Long): String {
         else -> String.format(Locale.US, "%.2f", mbps)
     }
 }
-
-/** 辅助单位 KiB/s（与 Mbps 同一数据源，只是换单位展示）。 */
-private fun fmtKiB(bytesPerSec: Long): String =
-    String.format(Locale.US, "%.0f KiB/s", bytesPerSec.coerceAtLeast(0L) / 1024.0)
 
 /** 按数字长度给速率主数字降字号：360dp 宽度下两列并排不换行、不裁切。 */
 private fun rateValueSize(text: String): TextUnit = when {

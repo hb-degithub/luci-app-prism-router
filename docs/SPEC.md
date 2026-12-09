@@ -1008,14 +1008,18 @@ config panel 'panel'
 ### 12.1 安装内容
 
 ```
-/www/cgi-bin/prism-router-control   0755   ucode CGI：HTTP 写接口 + 本机 root 的 apply 重放
-/etc/prism-router/paused.json       0600   暂停列表（{"v":1,"paused":[...]}，原子写）
-/etc/prism-router/control.log       0600   审计（最近 200 行）
+/www/cgi-bin/prism-router-control                         0755  ucode CGI：HTTP 写接口 + 本机 root 的 apply/clear
+/etc/prism-router/paused.json                             0600  暂停列表（{"v":1,"paused":[...]}，原子写）
+/usr/share/nftables.d/chain-pre/forward/90-prism-router.nft 0644 fw4 include（与 paused.json 同步，空列表时删除）
+/etc/prism-router/control.log                             0600  审计（最近 200 行）
 ```
 
 `/etc/init.d/prism-routerd` 在 `procd_close_instance` 之后调用
-`/www/cgi-bin/prism-router-control apply`，把上次运行暂停的设备重新加回规则；
+`/www/cgi-bin/prism-router-control apply`，把上次运行暂停的设备重新加回规则并同步 fw4 include；
 失败只写一条 syslog（`logger -t prism-routerd`），不影响守护进程启动。
+同时 fw4 每次重载（`firewall reload`）会自动加载 `90-prism-router.nft`，保证暂停规则在防火墙重载后不丢失；
+包卸载（`prerm`）会调用 `/www/cgi-bin/prism-router-control clear` 移除 `90-prism-router.nft` 与内核暂停规则，
+并清理 `retention.uc` 的 cron 任务（`paused.json` 保留供重装/回滚）。
 
 ### 12.2 配置（UCI `prism-router`，section `panel`）
 
@@ -1099,19 +1103,20 @@ nft delete rule inet fw4 forward handle <N>
 - 每次成功的 pause/resume 后重写；`list` 不碰它。
 - 读取时丢弃非法/保护目标 MAC（脏文件不会卡住重放）。
 
-### 12.8 apply 模式（仅本机 root，无 HTTP）
+### 12.8 apply / clear 模式（仅本机 root，无 HTTP）
 
 ```
 /www/cgi-bin/prism-router-control apply
+/www/cgi-bin/prism-router-control clear
 ```
 
-- 只有 **没有 `REQUEST_METHOD`** 且 `argv[0] == "apply"` 才进入；任何 CGI 请求都带
+- 只有 **没有 `REQUEST_METHOD`** 且 `argv[0]` 为 `"apply"` 或 `"clear"` 才进入；任何 CGI 请求都带
   `REQUEST_METHOD`，因此远程无法触发。
 - 要求 `euid == 0`（读 `/proc/self/status` 的 `Uid:` 首字段），否则退出码 1。
-- 不需要 token，**不受 `write_enabled` 影响**：这是恢复既有的管理决定，不是新的写操作；
-  要真正放开某台设备仍需带 token 的 `resume`。
-- 读 `paused.json`，逐条做归一化 + 保护目标校验后 `nft add rule`；已经在 forward 链里的跳过。
-- 幂等；单条失败不影响其余条目；有失败时退出码 1（无失败 0）。审计里 action 记为 `apply`。
+- `apply`：不需要 token，**不受 `write_enabled` 影响**（恢复既有管理决定）；先同步 `90-prism-router.nft`
+  （为空时删除），再读 `paused.json` 对缺失条目执行 `nft add rule`；幂等，审计记为 `apply`。
+- `clear`：删除 `90-prism-router.nft` 并逐条按 handle 删除内核中的 `prism-pause-*` 规则，审计记为 `clear`；
+  保留 `/etc/prism-router/paused.json` 供卸载后重装或回滚使用。
 
 ### 12.9 审计：`/etc/prism-router/control.log`
 
@@ -1410,10 +1415,13 @@ Content-Type: application/json
 → 200 {"ok":true,"token":"<32 hex>","user":"root","expires":<unix>}
 ```
 
+- 默认关闭：UCI `prism-router.panel.write_enabled` 必须为 `'1'`，否则所有请求（含登录）一律返回
+  `403 {"error":"write_disabled"}`。
 - 密码只用于与 `/etc/shadow` 的哈希比较：按 `$1$/$5$/$6$` 选 `openssl passwd -1/-5/-6`，
   用与原哈希相同的 salt，密码经 0600 临时文件传给 `openssl -in`（**不进 argv、不进日志**），
   比较用常量时间逐字节。
-- 登录失败同 IP 每分钟最多 5 次，超出 → `429 {"error":"rate_limited"}`；
+- 登录失败同 IP 每分钟最多 5 次，超出 → `429 {"error":"rate_limited"}`；判定与计数全程持有
+  `/tmp/prism-router/admin-rate/<ip>.lock` 排他文件锁（`fd.lock('x')`）并使用原子写，防止并发请求绕过；
   用户名默认 `root`，只接受 `^[a-z_][a-z0-9_-]{0,31}$`。
 - token 32 位十六进制；存储文件 0600、目录 0700；过期文件在验证时删除。
 - 后续请求带 token 的方式：`Authorization: Bearer <token>`（推荐）或 body/query 的 `token`。
@@ -1435,12 +1443,15 @@ Content-Type: application/json
 | `redirect_del` | POST | 是 | `{index}` | `{ok:true}`；index 不存在 → 400 |
 | `config_rollback` | POST | 是 | `{section}` | `{ok,backup}`；无备份 → 404 `no_backup` |
 
-校验顺序：方法 → （POST）body JSON → action 白名单 → login/logout 专用分支 →
-写 action 只接受 POST（否则 405）→ 只读 `config` 只接受 GET（否则 405）→ token。
+校验顺序：方法（非 GET/POST → 405）→ 总开关 `panel.write_enabled=='1'`（否则 `403 write_disabled`）→
+（POST）body JSON → action 白名单 → login/logout 专用分支 →
+写 action（`reboot`/`wifi_toggle`/`config_set`/`redirect_add`/`redirect_del`/`config_rollback`）只接受 POST（否则 405）→
+只读 `config` 只接受 GET（否则 405）→ token。
 
 | 情况 | 响应 |
 |---|---|
 | 非 GET/POST | `405 {"error":"method_not_allowed"}` |
+| `panel.write_enabled != '1'` | `403 {"error":"write_disabled"}` |
 | 缺少/未知 action、body 不是对象 | `400 {"error":"bad_request"}` |
 | 登录密码为空 | `400 {"error":"bad_request"}` |
 | 密码错误 | `400 {"error":"bad_credentials"}`（并计入限速） |

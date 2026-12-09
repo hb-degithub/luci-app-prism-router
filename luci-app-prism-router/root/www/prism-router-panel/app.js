@@ -661,34 +661,61 @@
 	}
 
 	/* ------------------------------------------------------------------ *
-	 * 今日流量：优先用今日 5 分钟桶，其次当日 daily 摘要
+	 * 今日流量：先找今日条目，对比 5 分钟桶求和与当日 summary，取较大值避免重启归零
 	 * ------------------------------------------------------------------ */
-	function todayStats() {
-		var out = { bytes: 0, direct: 0, proxy: 0, fromHistory: false };
+	function findTodayHistory() {
 		var history = app.history;
 		var days = history && Array.isArray(history.days) ? history.days : null;
-		if (!days || !days.length) return out;
+		if (!days || !days.length) return null;
 
 		var today = localDayKey(new Date());
-		var first = days[0];
-		if (!first || first.day !== today) return out;
+		for (var i = 0; i < days.length; i++) {
+			if (days[i] && days[i].day === today) return days[i];
+		}
+		/* 浏览器与路由器跨时区时，rpcd 仍只给路由器当日附带 buckets，以此兜底。 */
+		if (days[0] && Array.isArray(days[0].buckets) && days[0].buckets.length) {
+			return days[0];
+		}
+		return null;
+	}
 
+	function todayStats() {
+		var out = { bytes: 0, direct: 0, proxy: 0, fromHistory: false, source: '' };
+		var first = findTodayHistory();
+		if (!first) return out;
+
+		var bucketDirect = 0;
+		var bucketProxy = 0;
 		if (Array.isArray(first.buckets) && first.buckets.length) {
 			first.buckets.forEach(function (b) {
-				out.direct += n0(b.direct_rx) + n0(b.direct_tx);
-				out.proxy += n0(b.proxy_rx) + n0(b.proxy_tx);
+				bucketDirect += n0(b.direct_rx) + n0(b.direct_tx);
+				bucketProxy += n0(b.proxy_rx) + n0(b.proxy_tx);
 			});
-			out.bytes = out.direct + out.proxy;
-			out.fromHistory = true;
-			return out;
 		}
+		var bucketBytes = bucketDirect + bucketProxy;
 
+		var sumDirect = 0;
+		var sumProxy = 0;
+		var sumBytes = 0;
 		if (first.summary && first.summary.totals) {
 			var t = first.summary.totals;
-			out.direct = n0(t.direct_rx) + n0(t.direct_tx);
-			out.proxy = n0(t.proxy_rx) + n0(t.proxy_tx);
-			out.bytes = n0(t.rx) + n0(t.tx) || (out.direct + out.proxy);
-			out.fromHistory = out.bytes > 0;
+			sumDirect = n0(t.direct_rx) + n0(t.direct_tx);
+			sumProxy = n0(t.proxy_rx) + n0(t.proxy_tx);
+			sumBytes = (n0(t.rx) + n0(t.tx)) || (sumDirect + sumProxy);
+		}
+
+		if (sumBytes >= bucketBytes && sumBytes > 0) {
+			out.direct = sumDirect;
+			out.proxy = sumProxy;
+			out.bytes = sumBytes;
+			out.fromHistory = true;
+			out.source = 'summary';
+		} else if (bucketBytes > 0) {
+			out.direct = bucketDirect;
+			out.proxy = bucketProxy;
+			out.bytes = bucketBytes;
+			out.fromHistory = true;
+			out.source = 'buckets';
 		}
 		return out;
 	}
@@ -804,16 +831,29 @@
 		var todayBytes = today.fromHistory ? today.bytes : totalsSum(totals);
 		setText(dom.cardToday, fmtBytes(todayBytes));
 		setText(dom.cardTodaySub, today.fromHistory
-			? '今日 5 分钟桶 · 直连 ' + fmtBytes(today.direct) + ' / 代理 ' + fmtBytes(today.proxy)
+			? ((today.source === 'summary' ? '今日汇总' : '今日 5 分钟桶') +
+				' · 直连 ' + fmtBytes(today.direct) + ' / 代理 ' + fmtBytes(today.proxy))
 			: '暂无当日历史，显示进程累计');
 
 		var month = n0(totals.month_total);
 		var monthFromApi = month > 0;
 		if (!monthFromApi) month = totalsSum(totals);
 		setText(dom.cardMonth, fmtBytes(month));
-		setText(dom.cardMonthSub, (monthFromApi ? '本月合计' : '进程累计') +
-			' · 直连 ' + fmtBytes(n0(totals.direct_rx) + n0(totals.direct_tx)) +
-			' / 代理 ' + fmtBytes(n0(totals.proxy_rx) + n0(totals.proxy_tx)));
+		if (monthFromApi) {
+			var quota = (state.quota && typeof state.quota === 'object') ? state.quota : null;
+			var monthlyGb = n0(quota && quota.monthly_gb);
+			if (quota && quota.mode && quota.mode !== 'none' && monthlyGb > 0) {
+				var limit = monthlyGb * 1073741824;
+				setText(dom.cardMonthSub, '月配额 ' + monthlyGb + ' GB · 已用 ' + fmtPct(pct(month, limit)));
+			} else {
+				var period = str(quota && quota.period);
+				setText(dom.cardMonthSub, (period ? period + ' · ' : '本月 1 号至今 · ') + '跨月自动归零');
+			}
+		} else {
+			setText(dom.cardMonthSub, '进程累计 · 直连 ' +
+				fmtBytes(n0(totals.direct_rx) + n0(totals.direct_tx)) +
+				' / 代理 ' + fmtBytes(n0(totals.proxy_rx) + n0(totals.proxy_tx)));
+		}
 
 		var devices = Array.isArray(state.devices) ? state.devices : [];
 		var online = 0;
@@ -865,6 +905,49 @@
 		return base * 40;
 	}
 
+	/* 首屏本地采样不足 2 点时，用今日 5 分钟桶均值填充趋势图，避免首屏大块空白。 */
+	function historyBucketSamples() {
+		var entry = findTodayHistory();
+		if (!entry || !Array.isArray(entry.buckets) || entry.buckets.length < 2) return [];
+
+		var valid = [];
+		for (var i = 0; i < entry.buckets.length; i++) {
+			var b = entry.buckets[i];
+			var ts = toSec(b && b.ts);
+			if (ts > 0) valid.push({ ts: ts, b: b });
+		}
+		if (valid.length < 2) return [];
+		if (valid.length > MAX_SAMPLES) valid = valid.slice(valid.length - MAX_SAMPLES);
+
+		var diffs = [];
+		for (var j = 1; j < valid.length; j++) {
+			var dt = valid[j].ts - valid[j - 1].ts;
+			if (dt > 0) diffs.push(dt);
+		}
+		var step = 300;
+		if (diffs.length) {
+			diffs.sort(function (a, b) { return a - b; });
+			step = diffs[Math.floor(diffs.length / 2)];
+		}
+		step = Math.max(60, Math.min(3600, step));
+
+		return valid.map(function (item) {
+			var b = item.b;
+			return {
+				t: item.ts * 1000,
+				rx: (n0(b.direct_rx) + n0(b.proxy_rx)) / step,
+				tx: (n0(b.direct_tx) + n0(b.proxy_tx)) / step
+			};
+		});
+	}
+
+	function chartSeries() {
+		if (app.samples.length >= 2) return { mode: 'live', points: app.samples };
+		var hist = historyBucketSamples();
+		if (hist.length >= 2) return { mode: 'buckets', points: hist };
+		return { mode: 'live', points: app.samples };
+	}
+
 	function drawChart() {
 		var canvas = dom.canvas;
 		if (!canvas || typeof canvas.getContext !== 'function') return;
@@ -888,7 +971,7 @@
 		var pad = { top: 14, right: 14, bottom: 26, left: 62 };
 		var plotW = Math.max(40, cssW - pad.left - pad.right);
 		var plotH = Math.max(40, cssH - pad.top - pad.bottom);
-		var samples = app.samples;
+		var samples = chartSeries().points;
 
 		var maxVal = 0;
 		for (var i = 0; i < samples.length; i++) {
@@ -982,14 +1065,18 @@
 	}
 
 	function renderChart() {
-		var samples = app.samples;
+		var series = chartSeries();
+		var samples = series.points;
 		var hasData = samples.length >= 2;
+		var isBuckets = hasData && series.mode === 'buckets';
 
 		if (dom.chartEmpty) dom.chartEmpty.hidden = hasData;
 		/* 空图收成一条 120px 以内的占位，避免首屏被空画布占掉半屏（CSS 兜底 :has 同款）。 */
 		var chartBox = dom.canvas && dom.canvas.parentNode;
 		if (chartBox && chartBox.classList) chartBox.classList.toggle('is-empty', !hasData);
-		setText(dom.chartMeta, samples.length ? samples.length + ' 个采样点' : '采样中');
+		setText(dom.chartMeta, isBuckets
+			? ('今日 5 分钟桶 · ' + samples.length + ' 点')
+			: (samples.length ? samples.length + ' 个采样点' : '采样中'));
 		setText(dom.chartWindow, String(MAX_SAMPLES));
 
 		if (hasData) {
@@ -1001,11 +1088,14 @@
 				peakTx = Math.max(peakTx, s.tx);
 			});
 			if (dom.canvas) {
-				dom.canvas.setAttribute('aria-label',
-					'最近 ' + samples.length + ' 次采样的上下行速率曲线；当前下载 ' + fmtRate(last.rx) +
-					'，上传 ' + fmtRate(last.tx) + '；峰值下载 ' + fmtRate(peakRx) + '，上传 ' + fmtRate(peakTx) + '。');
+				dom.canvas.setAttribute('aria-label', isBuckets
+					? ('今日最近 ' + samples.length + ' 个 5 分钟桶均速曲线；最近下载 ' + fmtRate(last.rx) +
+						'，上传 ' + fmtRate(last.tx) + '；峰值下载 ' + fmtRate(peakRx) + '，上传 ' + fmtRate(peakTx) + '。')
+					: ('最近 ' + samples.length + ' 次采样的上下行速率曲线；当前下载 ' + fmtRate(last.rx) +
+						'，上传 ' + fmtRate(last.tx) + '；峰值下载 ' + fmtRate(peakRx) + '，上传 ' + fmtRate(peakTx) + '。'));
 			}
-			setText(dom.chartLegendNote, '纵轴：速率 · 峰值 ↓ ' + fmtRate(peakRx) + ' / ↑ ' + fmtRate(peakTx));
+			setText(dom.chartLegendNote, (isBuckets ? '今日 5 分钟桶均速 · ' : '纵轴：速率 · ') +
+				'峰值 ↓ ' + fmtRate(peakRx) + ' / ↑ ' + fmtRate(peakTx));
 		} else {
 			if (dom.canvas) dom.canvas.setAttribute('aria-label', '实时速率趋势图，暂无采样数据');
 			setText(dom.chartLegendNote, '纵轴：速率 · 横轴：采样时间');
