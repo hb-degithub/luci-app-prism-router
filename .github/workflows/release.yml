@@ -103,6 +103,12 @@ jobs:
           STORE_PASSWORD: ${{ secrets.PRISM_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.PRISM_KEY_PASSWORD }}
         run: |
+          cat > android/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
           if [ -z "${KEYSTORE_B64:-}" ]; then
             echo "未配置 PRISM_KEYSTORE_BASE64，跳过 release 签名（将退回 debug 签名）"
             exit 0

@@ -1,5 +1,10 @@
 # 复制为 android/gradle.properties 后填入本机签名口令。
 # 真实口令只保留在本机，CI 通过 GitHub Secrets 注入。
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+
 PRISM_STORE_PASSWORD=change-me
 PRISM_KEY_ALIAS=prism-router
 PRISM_KEY_PASSWORD=change-me
